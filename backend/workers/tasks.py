@@ -26,7 +26,10 @@ def init_workers(app, task_runner, env_manager):
     _env_manager = env_manager
 
 
-@celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
+# Note: This file is a template. Celery app needs to be imported from celery_app
+# from celery_app import celery_app
+
+# @celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
 def create_environment_task(self, env_id, name, vm_id, vm_config, p6_config):
     """Create environment task"""
     try:

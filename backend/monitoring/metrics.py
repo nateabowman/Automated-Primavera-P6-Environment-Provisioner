@@ -54,6 +54,7 @@ active_users = Gauge(
 
 def init_metrics(app):
     """Initialize Prometheus metrics"""
+    import time
     
     @app.route('/metrics')
     def metrics():
