@@ -1,0 +1,29 @@
+# Primavera P6 EPPM Installation Response File
+INSTALLER_UI=silent
+INSTALLER_MODE=install
+
+# Installation Path
+INSTALL_PATH={{ install_path }}
+
+# Database Configuration
+DATABASE_TYPE={{ database_type }}
+DATABASE_HOST={{ database_host }}
+DATABASE_PORT={{ database_port }}
+DATABASE_SID={{ database_sid }}
+DATABASE_USERNAME={{ database_username }}
+DATABASE_PASSWORD={{ database_password }}
+
+# WebLogic Configuration
+WEBLOGIC_HOME={{ weblogic_home }}
+WEBLOGIC_DOMAIN={{ weblogic_domain }}
+WEBLOGIC_ADMIN_PORT={{ weblogic_admin_port }}
+
+# Component Selection
+INSTALL_P6_EPPM=yes
+INSTALL_P6_WEB=yes
+INSTALL_P6_CLIENT=no
+
+# Service Configuration
+INSTALL_AS_SERVICE=yes
+SERVICE_START_TYPE=Automatic
+

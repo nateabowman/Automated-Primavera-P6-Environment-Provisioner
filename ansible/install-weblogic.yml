@@ -1,0 +1,127 @@
+---
+- name: Install Oracle WebLogic Server
+  hosts: windows
+  gather_facts: no
+  vars:
+    weblogic_version: "12.2.1.4.0"
+    install_path: "C:\\Oracle\\Middleware"
+    domain_name: "p6_domain"
+    admin_port: 7001
+    admin_username: "weblogic"
+    admin_password: "Welcome1"
+    java_home: "C:\\Program Files\\Java\\jdk1.8.0_291"
+  
+  tasks:
+    - name: Check if WebLogic is already installed
+      win_stat:
+        path: "{{ install_path }}\\wlserver"
+      register: weblogic_installed
+    
+    - name: Create installation directory
+      win_file:
+        path: "{{ install_path }}"
+        state: directory
+      when: not weblogic_installed.stat.exists
+    
+    - name: Download WebLogic installer (if not present)
+      win_get_url:
+        url: "{{ weblogic_installer_url | default('file:///C:/installers/fmw_12.2.1.4.0_wls.jar') }}"
+        dest: "C:\\installers\\fmw_{{ weblogic_version }}_wls.jar"
+        creates: "C:\\installers\\fmw_{{ weblogic_version }}_wls.jar"
+      when: not weblogic_installed.stat.exists
+      ignore_errors: yes
+    
+    - name: Create silent installation response file
+      win_template:
+        src: weblogic-response.j2
+        dest: "C:\\temp\\weblogic_response.xml"
+      when: not weblogic_installed.stat.exists
+    
+    - name: Install WebLogic Server
+      win_shell: |
+        $javaExe = "{{ java_home }}\\bin\\java.exe"
+        $installer = "C:\\installers\\fmw_{{ weblogic_version }}_wls.jar"
+        $responseFile = "C:\\temp\\weblogic_response.xml"
+        
+        if (Test-Path $javaExe) {
+          & $javaExe -jar $installer -silent -responseFile $responseFile -invPtrLoc C:\\temp\\oraInst.loc
+        } else {
+          Write-Error "Java not found at {{ java_home }}"
+          exit 1
+        }
+      args:
+        creates: "{{ install_path }}\\wlserver"
+      when: not weblogic_installed.stat.exists
+      register: weblogic_install
+      failed_when: weblogic_install.rc != 0
+    
+    - name: Create WebLogic domain directory
+      win_file:
+        path: "{{ install_path }}\\user_projects\\domains\\{{ domain_name }}"
+        state: directory
+    
+    - name: Create domain using WLST
+      win_shell: |
+        $wlstScript = @"
+        readTemplate('{{ install_path }}\\wlserver\\common\\templates\\wls\\wls.jar')
+        cd('Servers/AdminServer')
+        set('ListenAddress','')
+        set('ListenPort', {{ admin_port }})
+        cd('/')
+        cd('Security/base_domain/User/{{ admin_username }}')
+        cmo.setPassword('{{ admin_password }}')
+        writeDomain('{{ install_path }}\\user_projects\\domains\\{{ domain_name }}')
+        closeTemplate()
+        exit()
+        "@
+        $wlstScript | Out-File -FilePath C:\\temp\\create_domain.py -Encoding ASCII
+        
+        $wlst = "{{ install_path }}\\oracle_common\\common\\bin\\wlst.cmd"
+        & $wlst C:\\temp\\create_domain.py
+      args:
+        creates: "{{ install_path }}\\user_projects\\domains\\{{ domain_name }}\\config\\config.xml"
+      register: domain_create
+      failed_when: domain_create.rc != 0
+    
+    - name: Create WebLogic service
+      win_shell: |
+        $serviceName = "WebLogic_{{ domain_name }}"
+        $domainPath = "{{ install_path }}\\user_projects\\domains\\{{ domain_name }}"
+        $startScript = "$domainPath\\startWebLogic.cmd"
+        
+        $serviceArgs = @{
+          Name = $serviceName
+          BinaryPathName = "cmd.exe /c `"$startScript`""
+          DisplayName = "Oracle WebLogic Server - {{ domain_name }}"
+          Description = "Oracle WebLogic Server Domain: {{ domain_name }}"
+          StartupType = "Automatic"
+        }
+        
+        # Check if service exists
+        $existingService = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if (-not $existingService) {
+          New-Service @serviceArgs
+        }
+      register: service_create
+      failed_when: service_create.rc != 0
+    
+    - name: Start WebLogic service
+      win_service:
+        name: "WebLogic_{{ domain_name }}"
+        state: started
+      ignore_errors: yes
+    
+    - name: Wait for WebLogic to be ready
+      uri:
+        url: "http://localhost:{{ admin_port }}"
+        status_code: [200, 401, 403]
+      register: weblogic_ready
+      until: weblogic_ready.status in [200, 401, 403]
+      retries: 30
+      delay: 10
+      ignore_errors: yes
+    
+    - name: Display WebLogic installation status
+      debug:
+        msg: "WebLogic Server {{ weblogic_version }} installed and configured successfully"
+

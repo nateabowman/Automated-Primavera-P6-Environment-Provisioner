@@ -1,0 +1,68 @@
+# Primavera P6 Environment Provisioner Configuration
+
+proxmox:
+  host: "https://proxmox.example.com:8006"
+  username: "root@pam"
+  password: "your-password"
+  verify_ssl: false
+  node: "pve"  # Proxmox node name
+
+virtualmin:
+  host: "https://virtualmin.example.com:10000"
+  username: "admin"
+  password: "your-password"
+  verify_ssl: false
+
+database:
+  type: "sqlite"  # sqlite, postgresql, mysql
+  connection_string: "sqlite:///environments.db"
+  # For PostgreSQL: postgresql://user:pass@localhost/dbname
+  # For MySQL: mysql://user:pass@localhost/dbname
+
+vm_config:
+  template_vm_id: 100  # Proxmox VM template ID for Windows Server
+  default_memory: 4096  # MB
+  default_cores: 2
+  default_disk_size: "50G"
+  storage: "local-lvm"
+  network_bridge: "vmbr0"
+  
+windows:
+  admin_username: "Administrator"
+  admin_password: "ChangeMe123!"  # Should use secrets management
+  domain: "p6.local"
+  
+weblogic:
+  version: "12.2.1.4.0"
+  install_path: "C:\\Oracle\\Middleware"
+  domain_name: "p6_domain"
+  admin_port: 7001
+  admin_username: "weblogic"
+  admin_password: "Welcome1"  # Should use secrets management
+  
+p6_eppm:
+  version: "21.12"
+  install_path: "C:\\Oracle\\Primavera"
+  database_type: "Oracle"  # Oracle, SQL Server, MySQL
+  database_host: "localhost"
+  database_port: 1521
+  database_sid: "ORCL"
+  database_username: "p6admin"
+  database_password: "p6password"  # Should use secrets management
+  
+scheduler:
+  enabled: true
+  rebuild_schedule: "0 2 * * 0"  # Cron format: Every Sunday at 2 AM
+  cleanup_old_snapshots_days: 30
+  
+dashboard:
+  port: 5000
+  secret_key: "change-this-secret-key"
+  jwt_secret: "change-this-jwt-secret"
+  
+logging:
+  level: "INFO"
+  file: "logs/provisioner.log"
+  max_size_mb: 100
+  backup_count: 10
+

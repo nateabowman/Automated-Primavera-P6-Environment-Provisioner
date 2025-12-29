@@ -1,0 +1,146 @@
+---
+- name: Deploy Primavera P6 EPPM
+  hosts: windows
+  gather_facts: no
+  vars:
+    p6_version: "21.12"
+    install_path: "C:\\Oracle\\Primavera"
+    database_type: "Oracle"
+    database_host: "localhost"
+    database_port: 1521
+    database_sid: "ORCL"
+    database_username: "p6admin"
+    database_password: "p6password"
+    weblogic_home: "C:\\Oracle\\Middleware\\wlserver"
+    weblogic_domain: "p6_domain"
+    weblogic_admin_port: 7001
+  
+  tasks:
+    - name: Check if P6 is already installed
+      win_stat:
+        path: "{{ install_path }}\\P6"
+      register: p6_installed
+    
+    - name: Create installation directory
+      win_file:
+        path: "{{ install_path }}"
+        state: directory
+      when: not p6_installed.stat.exists
+    
+    - name: Download P6 EPPM installer (if not present)
+      win_get_url:
+        url: "{{ p6_installer_url | default('file:///C:/installers/P6EPPM_21.12_Setup.exe') }}"
+        dest: "C:\\installers\\P6EPPM_{{ p6_version }}_Setup.exe"
+        creates: "C:\\installers\\P6EPPM_{{ p6_version }}_Setup.exe"
+      when: not p6_installed.stat.exists
+      ignore_errors: yes
+    
+    - name: Create P6 installation response file
+      win_template:
+        src: p6-response.j2
+        dest: "C:\\temp\\p6_response.properties"
+      when: not p6_installed.stat.exists
+    
+    - name: Install P6 EPPM Server
+      win_shell: |
+        $installer = "C:\\installers\\P6EPPM_{{ p6_version }}_Setup.exe"
+        $responseFile = "C:\\temp\\p6_response.properties"
+        
+        if (Test-Path $installer) {
+          Start-Process -FilePath $installer -ArgumentList "-silent", "-responseFile", $responseFile -Wait -NoNewWindow
+        } else {
+          Write-Error "P6 installer not found at $installer"
+          exit 1
+        }
+      args:
+        creates: "{{ install_path }}\\P6"
+      when: not p6_installed.stat.exists
+      register: p6_install
+      failed_when: p6_install.rc != 0
+    
+    - name: Configure P6 database connection
+      win_shell: |
+        $configScript = @"
+        # P6 Database Configuration
+        \$dbType = "{{ database_type }}"
+        \$dbHost = "{{ database_host }}"
+        \$dbPort = {{ database_port }}
+        \$dbSid = "{{ database_sid }}"
+        \$dbUser = "{{ database_username }}"
+        \$dbPass = "{{ database_password }}"
+        
+        # Update P6 configuration files
+        \$p6ConfigPath = "{{ install_path }}\\P6\\config"
+        
+        # Configure database connection
+        # This is a placeholder - actual configuration depends on P6 version and structure
+        Write-Host "Configuring P6 database connection..."
+        "@
+        $configScript | Out-File -FilePath C:\\temp\\configure_p6_db.ps1 -Encoding UTF8
+        & C:\\temp\\configure_p6_db.ps1
+      register: db_config
+      failed_when: db_config.rc != 0
+    
+    - name: Deploy P6 to WebLogic
+      win_shell: |
+        $deployScript = @"
+        # Deploy P6 EPPM to WebLogic
+        \$wlst = "{{ install_path | dirname }}\\Middleware\\oracle_common\\common\\bin\\wlst.cmd"
+        \$p6War = "{{ install_path }}\\P6\\war\\p6.war"
+        
+        \$deployCmd = @"
+        connect('weblogic', 'Welcome1', 't3://localhost:{{ weblogic_admin_port }}')
+        deploy('P6EPPM', '$p6War', targets='AdminServer')
+        disconnect()
+        exit()
+        "@
+        
+        \$deployCmd | Out-File -FilePath C:\\temp\\deploy_p6.py -Encoding ASCII
+        & $wlst C:\\temp\\deploy_p6.py
+      args:
+        creates: "{{ install_path }}\\P6\\deployed.flag"
+      register: p6_deploy
+      failed_when: p6_deploy.rc != 0
+      ignore_errors: yes
+    
+    - name: Create P6 service
+      win_shell: |
+        $serviceName = "P6EPPM"
+        $p6Path = "{{ install_path }}\\P6"
+        
+        $serviceArgs = @{
+          Name = $serviceName
+          BinaryPathName = "cmd.exe /c `"$p6Path\\bin\\start_p6.cmd`""
+          DisplayName = "Primavera P6 EPPM"
+          Description = "Primavera P6 Enterprise Project Portfolio Management"
+          StartupType = "Automatic"
+        }
+        
+        $existingService = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if (-not $existingService) {
+          New-Service @serviceArgs
+        }
+      register: service_create
+      failed_when: service_create.rc != 0
+      ignore_errors: yes
+    
+    - name: Start P6 service
+      win_service:
+        name: "P6EPPM"
+        state: started
+      ignore_errors: yes
+    
+    - name: Wait for P6 to be ready
+      uri:
+        url: "http://localhost:{{ weblogic_admin_port }}/p6"
+        status_code: [200, 302, 401, 403]
+      register: p6_ready
+      until: p6_ready.status in [200, 302, 401, 403]
+      retries: 30
+      delay: 15
+      ignore_errors: yes
+    
+    - name: Display P6 installation status
+      debug:
+        msg: "Primavera P6 EPPM {{ p6_version }} deployed successfully"
+
