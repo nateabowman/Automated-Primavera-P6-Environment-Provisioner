@@ -17,11 +17,22 @@ from datetime import datetime, timedelta
 import threading
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from database import db, Environment, Snapshot, ProvisioningTask, User
+from database import db, Environment, Snapshot, ProvisioningTask, User, AuditLog
+from flask_migrate import Migrate
 from proxmox_client import ProxmoxClient
 from virtualmin_client import VirtualminClient
 from environment_manager import EnvironmentManager
 from task_runner import TaskRunner
+from secrets_manager import SecretsManager
+from auth import (
+    require_permission, require_role, get_current_user,
+    generate_2fa_secret, get_2fa_qr_code, verify_2fa_code,
+    encrypt_secret, decrypt_secret
+)
+from middleware.security import init_security_middleware
+from middleware.audit import init_audit_middleware, audit_log
+from middleware.logging import init_logging_middleware
+from monitoring.metrics import init_metrics, update_environment_metrics
 
 # Configure logging
 logging.basicConfig(
@@ -43,12 +54,16 @@ if not os.path.exists(config_path):
 with open(config_path, 'r') as f:
     config = yaml.safe_load(f)
 
+# Initialize secrets manager
+secrets_manager = SecretsManager(config)
+
 # Initialize Flask app
 app = Flask(__name__)
 
-# Security: Generate secrets if not provided (warn in production)
-secret_key = config.get('dashboard', {}).get('secret_key')
-jwt_secret = config.get('dashboard', {}).get('jwt_secret')
+# Security: Use secrets manager for secrets
+dashboard_secrets = secrets_manager.get_dashboard_secrets()
+secret_key = dashboard_secrets.get('secret_key')
+jwt_secret = dashboard_secrets.get('jwt_secret')
 
 if not secret_key or secret_key == 'dev-secret-key':
     if os.getenv('FLASK_ENV') == 'production':
@@ -65,7 +80,11 @@ if not jwt_secret or jwt_secret == 'dev-jwt-secret':
 app.config['SECRET_KEY'] = secret_key
 app.config['JWT_SECRET_KEY'] = jwt_secret
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(hours=24)
-app.config['SQLALCHEMY_DATABASE_URI'] = config.get('database', {}).get('connection_string', 'sqlite:///environments.db')
+app.config['ENV'] = os.getenv('FLASK_ENV', 'development')
+
+# Database connection from secrets manager
+db_connection = secrets_manager.get_database_credentials()
+app.config['SQLALCHEMY_DATABASE_URI'] = db_connection or config.get('database', {}).get('connection_string', 'sqlite:///environments.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 # CORS: Restrict to specific origins in production
@@ -77,6 +96,18 @@ else:
 
 jwt = JWTManager(app)
 
+# Initialize security middleware
+init_security_middleware(app)
+
+# Initialize structured logging middleware
+init_logging_middleware(app)
+
+# Initialize audit logging middleware
+init_audit_middleware(app)
+
+# Initialize Prometheus metrics
+init_metrics(app)
+
 # Rate limiting
 limiter = Limiter(
     app=app,
@@ -85,28 +116,43 @@ limiter = Limiter(
     storage_uri="memory://"
 )
 
-# Initialize database
+# Initialize database and migrations
 db.init_app(app)
+migrate = Migrate(app, db)
+
 with app.app_context():
-    db.create_all()
+    # Create tables if they don't exist (for initial setup)
+    # In production, use migrations: flask db upgrade
+    try:
+        db.create_all()
+    except Exception as e:
+        logger.warning(f"Database tables may already exist: {str(e)}")
     # Create default admin user if it doesn't exist
     admin_user = User.query.filter_by(username='admin').first()
     if not admin_user:
-        default_password = config.get('dashboard', {}).get('default_admin_password', 'admin')
+        default_password = dashboard_secrets.get('default_admin_password', 'admin')
         if default_password == 'admin' and os.getenv('FLASK_ENV') == 'production':
             raise ValueError("default_admin_password must be changed in production!")
         admin_user = User(
             username='admin',
             password_hash=generate_password_hash(default_password),
-            is_admin=True
+            is_admin=True,
+            role='admin'
         )
         db.session.add(admin_user)
         db.session.commit()
         logger.warning(f"Created default admin user. Change password immediately!")
 
-# Initialize clients
-proxmox_client = ProxmoxClient(config['proxmox'])
-virtualmin_client = VirtualminClient(config['virtualmin'])
+# Initialize clients with secrets manager
+proxmox_creds = secrets_manager.get_proxmox_credentials()
+virtualmin_creds = secrets_manager.get_virtualmin_credentials()
+
+# Merge with config (secrets take precedence)
+proxmox_config = {**config.get('proxmox', {}), **proxmox_creds}
+virtualmin_config = {**config.get('virtualmin', {}), **virtualmin_creds}
+
+proxmox_client = ProxmoxClient(proxmox_config)
+virtualmin_client = VirtualminClient(virtualmin_config)
 env_manager = EnvironmentManager(proxmox_client, virtualmin_client, config)
 task_runner = TaskRunner(env_manager, db)
 
@@ -128,14 +174,16 @@ def health_check():
 
 @app.route('/api/auth/login', methods=['POST'])
 @limiter.limit("5 per minute")
+@audit_log(action='login', resource_type='user')
 def login():
-    """Authentication endpoint with rate limiting"""
+    """Authentication endpoint with rate limiting and 2FA support"""
     data = request.get_json()
     if not data:
         return jsonify({'error': 'Invalid request'}), 400
     
     username = data.get('username', '').strip()
     password = data.get('password', '')
+    two_factor_code = data.get('two_factor_code')
     
     # Input validation
     if not username or not password:
@@ -151,8 +199,33 @@ def login():
     # Authenticate user
     user = User.query.filter_by(username=username).first()
     if user and check_password_hash(user.password_hash, password):
+        # Check 2FA if enabled
+        if user.two_factor_enabled:
+            if not two_factor_code:
+                return jsonify({
+                    'error': 'Two-factor authentication required',
+                    'two_factor_required': True
+                }), 401
+            
+            # Verify 2FA code
+            try:
+                secret = decrypt_secret(user.two_factor_secret)
+                if not verify_2fa_code(secret, two_factor_code):
+                    logger.warning(f"Invalid 2FA code for user: {username}")
+                    return jsonify({'error': 'Invalid two-factor code'}), 401
+            except Exception as e:
+                logger.error(f"Error verifying 2FA: {str(e)}")
+                return jsonify({'error': 'Two-factor authentication error'}), 500
+        
+        # Update last login
+        user.last_login = datetime.utcnow()
+        db.session.commit()
+        
         access_token = create_access_token(identity=username)
-        return jsonify({'access_token': access_token}), 200
+        return jsonify({
+            'access_token': access_token,
+            'user': user.to_dict()
+        }), 200
     
     # Log failed login attempt
     logger.warning(f"Failed login attempt for username: {username}")
@@ -160,6 +233,8 @@ def login():
 
 @app.route('/api/environments', methods=['GET'])
 @jwt_required()
+@require_permission('view_environments')
+@audit_log(action='list_environments', resource_type='environment')
 def list_environments():
     """List all environments"""
     environments = Environment.query.all()
@@ -167,7 +242,9 @@ def list_environments():
 
 @app.route('/api/environments', methods=['POST'])
 @jwt_required()
+@require_permission('manage_environments')
 @limiter.limit("10 per hour")
+@audit_log(action='create_environment', resource_type='environment', log_response=True)
 def create_environment():
     """Create a new P6 environment"""
     data = request.get_json()
@@ -229,7 +306,9 @@ def get_environment(env_id):
 
 @app.route('/api/environments/<int:env_id>', methods=['DELETE'])
 @jwt_required()
+@require_permission('manage_environments')
 @limiter.limit("5 per hour")
+@audit_log(action='delete_environment', resource_type='environment', resource_id='env_id')
 def delete_environment(env_id):
     """Delete an environment"""
     try:
@@ -248,7 +327,9 @@ def delete_environment(env_id):
 
 @app.route('/api/environments/<int:env_id>/clone', methods=['POST'])
 @jwt_required()
+@require_permission('manage_environments')
 @limiter.limit("5 per hour")
+@audit_log(action='clone_environment', resource_type='environment', resource_id='env_id')
 def clone_environment(env_id):
     """Clone an existing environment"""
     data = request.get_json() or {}
@@ -285,7 +366,9 @@ def clone_environment(env_id):
 
 @app.route('/api/environments/<int:env_id>/rebuild', methods=['POST'])
 @jwt_required()
+@require_permission('manage_environments')
 @limiter.limit("5 per hour")
+@audit_log(action='rebuild_environment', resource_type='environment', resource_id='env_id')
 def rebuild_environment(env_id):
     """Rebuild an environment"""
     env = Environment.query.get_or_404(env_id)
@@ -389,11 +472,169 @@ def get_task_status(task_id):
 
 @app.route('/api/tasks', methods=['GET'])
 @jwt_required()
+@require_permission('view_tasks')
+@audit_log(action='list_tasks', resource_type='task')
 def list_tasks():
     """List all tasks"""
     limit = request.args.get('limit', 50, type=int)
     tasks = ProvisioningTask.query.order_by(ProvisioningTask.created_at.desc()).limit(limit).all()
     return jsonify([task.to_dict() for task in tasks])
+
+# 2FA Endpoints
+@app.route('/api/auth/2fa/setup', methods=['POST'])
+@jwt_required()
+@audit_log(action='setup_2fa', resource_type='user')
+def setup_2fa():
+    """Setup 2FA for current user"""
+    user = get_current_user()
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+    
+    secret = generate_2fa_secret(user.username)
+    qr_code, totp_uri = get_2fa_qr_code(secret, user.username)
+    
+    # Store encrypted secret (not enabled yet, user needs to verify)
+    user.two_factor_secret = encrypt_secret(secret)
+    db.session.commit()
+    
+    return jsonify({
+        'secret': secret,  # Only shown during setup
+        'qr_code': qr_code,
+        'totp_uri': totp_uri
+    }), 200
+
+@app.route('/api/auth/2fa/verify', methods=['POST'])
+@jwt_required()
+@audit_log(action='verify_2fa_setup', resource_type='user')
+def verify_2fa_setup():
+    """Verify 2FA code to enable it"""
+    user = get_current_user()
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+    
+    if not user.two_factor_secret:
+        return jsonify({'error': '2FA not set up. Call /setup first'}), 400
+    
+    data = request.get_json()
+    code = data.get('code')
+    if not code:
+        return jsonify({'error': 'Code required'}), 400
+    
+    secret = decrypt_secret(user.two_factor_secret)
+    if verify_2fa_code(secret, code):
+        user.two_factor_enabled = True
+        db.session.commit()
+        return jsonify({'message': '2FA enabled successfully'}), 200
+    else:
+        return jsonify({'error': 'Invalid code'}), 400
+
+@app.route('/api/auth/2fa/disable', methods=['POST'])
+@jwt_required()
+@audit_log(action='disable_2fa', resource_type='user')
+def disable_2fa():
+    """Disable 2FA for current user"""
+    user = get_current_user()
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+    
+    user.two_factor_enabled = False
+    user.two_factor_secret = None
+    db.session.commit()
+    
+    return jsonify({'message': '2FA disabled successfully'}), 200
+
+# User Management Endpoints
+@app.route('/api/users', methods=['GET'])
+@jwt_required()
+@require_role('admin')
+@audit_log(action='list_users', resource_type='user')
+def list_users():
+    """List all users (admin only)"""
+    users = User.query.all()
+    return jsonify([user.to_dict() for user in users])
+
+@app.route('/api/users/<int:user_id>', methods=['GET'])
+@jwt_required()
+@require_role('admin')
+@audit_log(action='view_user', resource_type='user', resource_id='user_id')
+def get_user(user_id):
+    """Get user details (admin only)"""
+    user = User.query.get_or_404(user_id)
+    return jsonify(user.to_dict())
+
+@app.route('/api/users/<int:user_id>', methods=['PUT'])
+@jwt_required()
+@require_role('admin')
+@audit_log(action='update_user', resource_type='user', resource_id='user_id')
+def update_user(user_id):
+    """Update user (admin only)"""
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    
+    if 'role' in data:
+        if data['role'] in ['admin', 'operator', 'viewer']:
+            user.role = data['role']
+            user.is_admin = (data['role'] == 'admin')
+    
+    if 'password' in data and data['password']:
+        user.password_hash = generate_password_hash(data['password'])
+    
+    db.session.commit()
+    return jsonify(user.to_dict())
+
+@app.route('/api/users', methods=['POST'])
+@jwt_required()
+@require_role('admin')
+@audit_log(action='create_user', resource_type='user')
+def create_user():
+    """Create a new user (admin only)"""
+    data = request.get_json()
+    
+    if not data.get('username') or not data.get('password'):
+        return jsonify({'error': 'Username and password required'}), 400
+    
+    if User.query.filter_by(username=data['username']).first():
+        return jsonify({'error': 'Username already exists'}), 400
+    
+    role = data.get('role', 'viewer')
+    user = User(
+        username=data['username'],
+        password_hash=generate_password_hash(data['password']),
+        role=role,
+        is_admin=(role == 'admin')
+    )
+    
+    db.session.add(user)
+    db.session.commit()
+    
+    return jsonify(user.to_dict()), 201
+
+@app.route('/api/audit-logs', methods=['GET'])
+@jwt_required()
+@require_role('admin')
+def list_audit_logs():
+    """List audit logs (admin only)"""
+    limit = request.args.get('limit', 100, type=int)
+    offset = request.args.get('offset', 0, type=int)
+    action = request.args.get('action')
+    username = request.args.get('username')
+    
+    query = AuditLog.query
+    
+    if action:
+        query = query.filter_by(action=action)
+    if username:
+        query = query.filter_by(username=username)
+    
+    logs = query.order_by(AuditLog.created_at.desc()).offset(offset).limit(limit).all()
+    total = query.count()
+    
+    return jsonify({
+        'logs': [log.to_dict() for log in logs],
+        'total': total,
+        'offset': offset,
+        'limit': limit
+    })
 
 def scheduled_rebuild():
     """Scheduled task to rebuild environments"""
